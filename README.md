@@ -4,7 +4,6 @@ Vibe is a casual, mobile-first chat web app where Instagram meets Discord — bu
 
 ## Features
 
-- **Demo Mode out of the box**: Works immediately with local demo data before connecting Supabase.
 - **Auth & Onboarding**: Email/password + Google sign-in, plus first-time profile setup (`@username`, display name, avatar, short bio).
 - **Hangouts (Servers) & Channels**: Create or join Hangouts via invite code with real-time `#general`, `#memes`, and custom text channels.
 - **DMs & Group Chats**: 1:1 and small friend groups with live typing indicators, read receipts, and online presence via Supabase Realtime Presence & Broadcast.
@@ -64,7 +63,7 @@ Supabase free-tier projects automatically pause after about **7 days of inactivi
 
 ```bash
 cp .env.example .env.local
-# Fill in VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY (or leave blank for Demo Mode)
+# Fill in VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY from your Supabase project
 npm install
 npm run dev
 ```
@@ -89,4 +88,3 @@ Scripts:
 - **How to delete your data**:
   - Open **Profile** → **Settings** → **Delete My Account & Data**.
   - This calls the `delete_my_account()` SQL function, permanently deleting your authentication record and cascading to your profile, friendships, messages, reactions, stories, and grid posts.
-  - In Demo Mode, clicking **Delete My Account & Data** clears all local browser storage (`localStorage`).

@@ -1,17 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  DEMO_CHANNELS,
-  DEMO_FRIENDSHIPS,
-  DEMO_ME_ID,
-  DEMO_MESSAGES,
-  DEMO_POSTS,
-  DEMO_PROFILES,
-  DEMO_SERVERS,
-  DEMO_STORIES,
-  DEMO_THREADS,
-  STORY_GRADIENTS,
-} from '../lib/demoData';
 import { compressImageForUpload } from '../lib/imageCompression';
+import { STORY_GRADIENTS } from '../lib/presets';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { LIMITS, normalizeChannelName, normalizeUsername, sanitizePlainText } from '../lib/validation';
 import { useApplyTheme } from './useTheme';
@@ -20,15 +9,15 @@ import type {
   DmThread,
   Friendship,
   Message,
+  MessageReaction,
   Profile,
   ProfilePost,
   ReportPayload,
   Server,
   Story,
-  ThemeMode,
 } from '../types';
 
-export type AuthModeState = 'loading' | 'signed_out' | 'needs_onboarding' | 'ready';
+export type AuthModeState = 'loading' | 'unconfigured' | 'signed_out' | 'needs_onboarding' | 'ready';
 
 interface SendMessageInput {
   channelId?: string | null;
@@ -53,7 +42,6 @@ interface OnboardingInput {
 }
 
 interface VibeContextValue {
-  mode: 'demo' | 'supabase';
   authState: AuthModeState;
   me: Profile | null;
   profiles: Record<string, Profile>;
@@ -66,19 +54,21 @@ interface VibeContextValue {
   stories: Story[];
   posts: ProfilePost[];
   onlineUserIds: Set<string>;
-  typingUsers: Record<string, string[]>; // targetId -> usernames
+  typingUsers: Record<string, string[]>;
   activeTarget: { type: 'channel' | 'dm'; id: string } | null;
   toast: { id: number; text: string; kind: 'info' | 'error' | 'success' } | null;
   showToast: (text: string, kind?: 'info' | 'error' | 'success') => void;
   setActiveTarget: (target: { type: 'channel' | 'dm'; id: string } | null) => void;
   loadOlderMessages: () => Promise<void>;
   sendTypingSignal: (targetType: 'channel' | 'dm', targetId: string) => void;
-  enterDemoMode: () => void;
   signInWithEmail: (email: string, password: string, isSignUp: boolean) => Promise<void>;
   signInWithGoogle: () => Promise<void>;
   signOut: () => Promise<void>;
   completeOnboarding: (input: OnboardingInput) => Promise<void>;
-  updateProfile: (patch: Partial<Pick<Profile, 'display_name' | 'bio' | 'theme' | 'accent_color'>>, avatarFile?: File | null) => Promise<void>;
+  updateProfile: (
+    patch: Partial<Pick<Profile, 'display_name' | 'bio' | 'theme' | 'accent_color'>>,
+    avatarFile?: File | null
+  ) => Promise<void>;
   sendMessage: (input: SendMessageInput) => Promise<void>;
   editMessage: (messageId: string, newContent: string) => Promise<void>;
   deleteMessage: (messageId: string) => Promise<void>;
@@ -102,37 +92,56 @@ interface VibeContextValue {
 
 const VibeContext = createContext<VibeContextValue | null>(null);
 
-const DEMO_STORAGE_KEY = 'vibe_demo_state_v1';
 const PAGE_SIZE = 30;
+const STORAGE_PREFIX = 'storage://';
+
+async function resolveStorageUrl(rawUrl: string | null): Promise<string | null> {
+  if (!rawUrl) return null;
+  if (!rawUrl.startsWith(STORAGE_PREFIX) || !supabase) return rawUrl;
+
+  const rest = rawUrl.slice(STORAGE_PREFIX.length);
+  const slashIdx = rest.indexOf('/');
+  if (slashIdx <= 0) return null;
+
+  const bucket = rest.slice(0, slashIdx);
+  const path = rest.slice(slashIdx + 1);
+
+  if (bucket === 'avatars') {
+    return supabase.storage.from('avatars').getPublicUrl(path).data.publicUrl;
+  }
+
+  const { data } = await supabase.storage.from(bucket).createSignedUrl(path, 60 * 60 * 24);
+  return data?.signedUrl ?? null;
+}
 
 export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [mode, setMode] = useState<'demo' | 'supabase'>(isSupabaseConfigured ? 'supabase' : 'demo');
-  const [authState, setAuthState] = useState<AuthModeState>(isSupabaseConfigured ? 'loading' : 'ready');
-
-  const [meId, setMeId] = useState<string>(DEMO_ME_ID);
-  const [profiles, setProfiles] = useState<Record<string, Profile>>(DEMO_PROFILES);
-  const [friendships, setFriendships] = useState<Friendship[]>(DEMO_FRIENDSHIPS);
-  const [servers, setServers] = useState<Server[]>(DEMO_SERVERS);
-  const [channels, setChannels] = useState<Channel[]>(DEMO_CHANNELS);
-  const [threads, setThreads] = useState<DmThread[]>(DEMO_THREADS);
-  const [messages, setMessages] = useState<Message[]>(DEMO_MESSAGES);
-  const [hasMoreMessages, setHasMoreMessages] = useState(false);
-  const [stories, setStories] = useState<Story[]>(DEMO_STORIES);
-  const [posts, setPosts] = useState<ProfilePost[]>(DEMO_POSTS);
-
-  const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(
-    () => new Set([DEMO_ME_ID, '00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000005'])
+  const [authState, setAuthState] = useState<AuthModeState>(
+    isSupabaseConfigured ? 'loading' : 'unconfigured'
   );
+
+  const [meId, setMeId] = useState<string>('');
+  const [profiles, setProfiles] = useState<Record<string, Profile>>({});
+  const [friendships, setFriendships] = useState<Friendship[]>([]);
+  const [servers, setServers] = useState<Server[]>([]);
+  const [channels, setChannels] = useState<Channel[]>([]);
+  const [threads, setThreads] = useState<DmThread[]>([]);
+  const [threadReadMap, setThreadReadMap] = useState<Record<string, Record<string, string>>>({});
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [stories, setStories] = useState<Story[]>([]);
+  const [posts, setPosts] = useState<ProfilePost[]>([]);
+
+  const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(() => new Set());
   const [typingUsers, setTypingUsers] = useState<Record<string, string[]>>({});
-  const [activeTarget, setActiveTargetState] = useState<{ type: 'channel' | 'dm'; id: string } | null>({
-    type: 'dm',
-    id: 'dm-1',
-  });
+  const [activeTarget, setActiveTargetState] = useState<{ type: 'channel' | 'dm'; id: string } | null>(null);
   const [toast, setToast] = useState<{ id: number; text: string; kind: 'info' | 'error' | 'success' } | null>(null);
+
   const typingTimersRef = useRef<Record<string, number>>({});
   const presenceChannelRef = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null);
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
 
-  const me = profiles[meId] ?? null;
+  const me = meId ? profiles[meId] ?? null : null;
 
   useApplyTheme(me?.theme ?? 'dark', me?.accent_color ?? '#a855f7');
 
@@ -144,109 +153,113 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }, 3400);
   }, []);
 
-  // Load persisted demo state if in demo mode
-  useEffect(() => {
-    if (mode !== 'demo') return;
-    try {
-      const saved = localStorage.getItem(DEMO_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed.profiles) setProfiles(parsed.profiles);
-        if (parsed.friendships) setFriendships(parsed.friendships);
-        if (parsed.servers) setServers(parsed.servers);
-        if (parsed.channels) setChannels(parsed.channels);
-        if (parsed.threads) setThreads(parsed.threads);
-        if (parsed.messages) setMessages(parsed.messages);
-        if (parsed.stories) setStories(parsed.stories);
-        if (parsed.posts) setPosts(parsed.posts);
+  const resetAllState = useCallback(() => {
+    setMeId('');
+    setProfiles({});
+    setFriendships([]);
+    setServers([]);
+    setChannels([]);
+    setThreads([]);
+    setThreadReadMap({});
+    setMessages([]);
+    setHasMoreMessages(false);
+    setStories([]);
+    setPosts([]);
+    setOnlineUserIds(new Set());
+    setTypingUsers({});
+    setActiveTargetState(null);
+  }, []);
+
+  const hydrateSupabaseData = useCallback(
+    async (uid: string, preserveActiveTarget = false): Promise<{ channels: Channel[]; threads: DmThread[] } | null> => {
+      if (!supabase) return null;
+      setMeId(uid);
+
+      const { data: myProfile, error: profErr } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('id', uid)
+        .maybeSingle();
+
+      if (profErr) {
+        showToast(profErr.message, 'error');
+        return null;
       }
-    } catch {
-      // Ignore corrupt local cache
-    }
-  }, [mode]);
 
-  // Persist demo state safely
-  useEffect(() => {
-    if (mode !== 'demo') return;
-    try {
-      localStorage.setItem(
-        DEMO_STORAGE_KEY,
-        JSON.stringify({ profiles, friendships, servers, channels, threads, messages, stories, posts })
-      );
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [mode, profiles, friendships, servers, channels, threads, messages, stories, posts]);
+      if (!myProfile) {
+        setAuthState('needs_onboarding');
+        return null;
+      }
 
-  // Load all initial Supabase data for authenticated user
-  const hydrateSupabaseData = useCallback(async (uid: string) => {
-    if (!supabase) return;
-    setMeId(uid);
+      const profileMap: Record<string, Profile> = { [myProfile.id]: myProfile };
 
-    const { data: myProfile, error: profErr } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', uid)
-      .maybeSingle();
+      const { data: frRows } = await supabase
+        .from('friendships')
+        .select('*')
+        .or(`requester_id.eq.${uid},addressee_id.eq.${uid}`);
 
-    if (profErr) {
-      showToast(profErr.message, 'error');
-      return;
-    }
+      const otherIds = new Set<string>();
+      (frRows ?? []).forEach((f) => {
+        otherIds.add(f.requester_id === uid ? f.addressee_id : f.requester_id);
+      });
 
-    if (!myProfile) {
-      setAuthState('needs_onboarding');
-      return;
-    }
+      const { data: memberRows } = await supabase
+        .from('server_members')
+        .select('server_id')
+        .eq('user_id', uid);
 
-    const profileMap: Record<string, Profile> = { [myProfile.id]: myProfile };
+      const serverIds = (memberRows ?? []).map((m) => m.server_id);
+      let srvRows: Server[] = [];
+      let chRows: Channel[] = [];
 
-    // Load friendships + profiles of friends/pending
-    const { data: frRows } = await supabase
-      .from('friendships')
-      .select('*')
-      .or(`requester_id.eq.${uid},addressee_id.eq.${uid}`);
+      if (serverIds.length > 0) {
+        const [{ data: srvs }, { data: chs }] = await Promise.all([
+          supabase.from('servers').select('*').in('id', serverIds).order('created_at', { ascending: true }),
+          supabase.from('channels').select('*').in('server_id', serverIds).order('position', { ascending: true }),
+        ]);
+        srvRows = srvs ?? [];
+        chRows = chs ?? [];
+      }
 
-    const otherIds = new Set<string>();
-    (frRows ?? []).forEach((f) => {
-      otherIds.add(f.requester_id === uid ? f.addressee_id : f.requester_id);
-    });
+      const { data: myThreadLinks } = await supabase
+        .from('dm_participants')
+        .select('thread_id')
+        .eq('user_id', uid);
 
-    // Load servers & channels
-    const { data: memberRows } = await supabase
-      .from('server_members')
-      .select('server_id')
-      .eq('user_id', uid);
+      const threadIds = (myThreadLinks ?? []).map((t) => t.thread_id);
+      let dmRows: DmThread[] = [];
+      const readMap: Record<string, Record<string, string>> = {};
 
-    const serverIds = (memberRows ?? []).map((m) => m.server_id);
-    let srvRows: Server[] = [];
-    let chRows: Channel[] = [];
+      if (threadIds.length > 0) {
+        const [{ data: tData }, { data: pData }] = await Promise.all([
+          supabase.from('dm_threads').select('*').in('id', threadIds).order('last_message_at', { ascending: false }),
+          supabase.from('dm_participants').select('thread_id, user_id, last_read_at').in('thread_id', threadIds),
+        ]);
 
-    if (serverIds.length > 0) {
-      const [{ data: srvs }, { data: chs }] = await Promise.all([
-        supabase.from('servers').select('*').in('id', serverIds).order('created_at', { ascending: true }),
-        supabase.from('channels').select('*').in('server_id', serverIds).order('position', { ascending: true }),
-      ]);
-      srvRows = srvs ?? [];
-      chRows = chs ?? [];
-    }
+        (pData ?? []).forEach((p) => {
+          otherIds.add(p.user_id);
+          if (!readMap[p.thread_id]) readMap[p.thread_id] = {};
+          readMap[p.thread_id][p.user_id] = p.last_read_at;
+        });
 
-    // Load DM threads & participants
-    const { data: myThreadLinks } = await supabase
-      .from('dm_participants')
-      .select('thread_id')
-      .eq('user_id', uid);
+        if (otherIds.size > 0) {
+          const { data: extraProfiles } = await supabase
+            .from('profiles')
+            .select('*')
+            .in('id', Array.from(otherIds));
+          (extraProfiles ?? []).forEach((p) => {
+            profileMap[p.id] = p;
+          });
+        }
 
-    const threadIds = (myThreadLinks ?? []).map((t) => t.thread_id);
-    let dmRows: DmThread[] = [];
-    if (threadIds.length > 0) {
-      const [{ data: tData }, { data: pData }] = await Promise.all([
-        supabase.from('dm_threads').select('*').in('id', threadIds).order('last_message_at', { ascending: false }),
-        supabase.from('dm_participants').select('thread_id, user_id').in('thread_id', threadIds),
-      ]);
-      (pData ?? []).forEach((p) => otherIds.add(p.user_id));
-
-      if (otherIds.size > 0) {
+        dmRows = (tData ?? []).map((t) => ({
+          ...t,
+          participants: (pData ?? [])
+            .filter((p) => p.thread_id === t.id)
+            .map((p) => profileMap[p.user_id])
+            .filter(Boolean),
+        }));
+      } else if (otherIds.size > 0) {
         const { data: extraProfiles } = await supabase
           .from('profiles')
           .select('*')
@@ -256,61 +269,59 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
         });
       }
 
-      dmRows = (tData ?? []).map((t) => ({
-        ...t,
-        participants: (pData ?? [])
-          .filter((p) => p.thread_id === t.id)
-          .map((p) => profileMap[p.user_id])
-          .filter(Boolean),
-      }));
-    } else if (otherIds.size > 0) {
-      const { data: extraProfiles } = await supabase
-        .from('profiles')
+      const { data: storyRows } = await supabase
+        .from('stories')
         .select('*')
-        .in('id', Array.from(otherIds));
-      (extraProfiles ?? []).forEach((p) => {
-        profileMap[p.id] = p;
-      });
-    }
+        .gt('expires_at', new Date().toISOString())
+        .order('created_at', { ascending: false });
 
-    // Load non-expired stories (expires_at > now())
-    const { data: storyRows } = await supabase
-      .from('stories')
-      .select('*')
-      .gt('expires_at', new Date().toISOString())
-      .order('created_at', { ascending: false });
+      const resolvedStories = await Promise.all(
+        (storyRows ?? []).map(async (s) => ({
+          ...s,
+          media_url: await resolveStorageUrl(s.media_url),
+        }))
+      );
 
-    // Load profile posts
-    const { data: postRows } = await supabase
-      .from('profile_posts')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(60);
+      const { data: postRows } = await supabase
+        .from('profile_posts')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(60);
 
-    setProfiles(profileMap);
-    setFriendships(frRows ?? []);
-    setServers(srvRows);
-    setChannels(chRows);
-    setThreads(dmRows);
-    setStories(storyRows ?? []);
-    setPosts(postRows ?? []);
+      setProfiles(profileMap);
+      setFriendships(frRows ?? []);
+      setServers(srvRows);
+      setChannels(chRows);
+      setThreads(dmRows);
+      setThreadReadMap(readMap);
+      setStories(resolvedStories);
+      setPosts(postRows ?? []);
 
-    if (dmRows.length > 0) {
-      setActiveTargetState({ type: 'dm', id: dmRows[0].id });
-    } else if (chRows.length > 0) {
-      setActiveTargetState({ type: 'channel', id: chRows[0].id });
-    } else {
-      setActiveTargetState(null);
-    }
+      if (!preserveActiveTarget) {
+        if (dmRows.length > 0) {
+          setActiveTargetState({ type: 'dm', id: dmRows[0].id });
+        } else if (chRows.length > 0) {
+          setActiveTargetState({ type: 'channel', id: chRows[0].id });
+        } else {
+          setActiveTargetState(null);
+        }
+      }
 
-    setAuthState('ready');
-  }, [showToast]);
+      setAuthState('ready');
+      return { channels: chRows, threads: dmRows };
+    },
+    [showToast]
+  );
 
   // Listen to Supabase Auth state
   useEffect(() => {
-    if (mode !== 'supabase' || !supabase) return;
+    const sb = supabase;
+    if (!isSupabaseConfigured || !sb) {
+      setAuthState('unconfigured');
+      return;
+    }
 
-    supabase.auth.getSession().then(({ data }) => {
+    sb.auth.getSession().then(({ data }) => {
       if (data.session?.user) {
         hydrateSupabaseData(data.session.user.id);
       } else {
@@ -318,10 +329,11 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     });
 
-    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: sub } = sb.auth.onAuthStateChange((_event, session) => {
       if (session?.user) {
         hydrateSupabaseData(session.user.id);
       } else {
+        resetAllState();
         setAuthState('signed_out');
       }
     });
@@ -329,12 +341,66 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => {
       sub.subscription.unsubscribe();
     };
-  }, [mode, hydrateSupabaseData]);
+  }, [hydrateSupabaseData, resetAllState]);
 
-  // Fetch paginated messages (30 at a time) for active target in Supabase mode
+  // Lightweight user-level Realtime channel for incoming friend requests & read receipts
+  useEffect(() => {
+    const sb = supabase;
+    if (!sb || authState !== 'ready' || !meId) return;
+
+    const userChannel = sb
+      .channel(`vibe-user:${meId}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'friendships' },
+        async (payload) => {
+          const row = (payload.new || payload.old) as Partial<Friendship> | null;
+          if (!row || (row.requester_id !== meId && row.addressee_id !== meId)) return;
+
+          if (payload.eventType === 'DELETE') {
+            setFriendships((prev) => prev.filter((f) => f.id !== row.id));
+            return;
+          }
+
+          const fr = payload.new as Friendship;
+          const otherId = fr.requester_id === meId ? fr.addressee_id : fr.requester_id;
+          if (!profilesRef.current[otherId]) {
+            const { data: prof } = await sb.from('profiles').select('*').eq('id', otherId).maybeSingle();
+            if (prof) {
+              setProfiles((prev) => ({ ...prev, [prof.id]: prof }));
+            }
+          }
+          setFriendships((prev) =>
+            prev.some((f) => f.id === fr.id)
+              ? prev.map((f) => (f.id === fr.id ? fr : f))
+              : [...prev, fr]
+          );
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'dm_participants' },
+        (payload) => {
+          const updated = payload.new as { thread_id: string; user_id: string; last_read_at: string };
+          setThreadReadMap((prev) => ({
+            ...prev,
+            [updated.thread_id]: {
+              ...(prev[updated.thread_id] ?? {}),
+              [updated.user_id]: updated.last_read_at,
+            },
+          }));
+        }
+      )
+      .subscribe();
+
+    return () => {
+      sb.removeChannel(userChannel);
+    };
+  }, [authState, meId]);
+
   const fetchMessagesForTarget = useCallback(
     async (target: { type: 'channel' | 'dm'; id: string }, beforeIso?: string) => {
-      if (mode !== 'supabase' || !supabase) return;
+      if (!supabase) return;
 
       const col = target.type === 'channel' ? 'channel_id' : 'thread_id';
       let query = supabase
@@ -354,13 +420,18 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return;
       }
 
-      const rows = (data ?? []).reverse().map((m) => ({
-        ...m,
-        reactions: m.message_reactions ?? [],
-      })) as Message[];
+      const rawRows = (data ?? []).reverse();
+      const rows = (await Promise.all(
+        rawRows.map(async (m) => ({
+          ...m,
+          image_url: await resolveStorageUrl(m.image_url),
+          reactions: (m.message_reactions ?? []) as MessageReaction[],
+        }))
+      )) as Message[];
 
-      // Ensure we have author profiles
-      const missingIds = Array.from(new Set(rows.map((r) => r.author_id))).filter((id) => !profiles[id]);
+      const missingIds = Array.from(new Set(rows.map((r) => r.author_id))).filter(
+        (id) => !profilesRef.current[id]
+      );
       if (missingIds.length > 0) {
         const { data: pRows } = await supabase.from('profiles').select('*').in('id', missingIds);
         if (pRows) {
@@ -381,15 +452,37 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setMessages(rows);
       }
     },
-    [mode, profiles, showToast]
+    [showToast]
   );
 
-  // Realtime subscription: max 2 lightweight channels (messages + presence/typing)
+  // Mark DM thread read when opened
+  const markThreadRead = useCallback(
+    async (threadId: string) => {
+      if (!supabase || !meId) return;
+      const nowIso = new Date().toISOString();
+      await supabase
+        .from('dm_participants')
+        .update({ last_read_at: nowIso })
+        .eq('thread_id', threadId)
+        .eq('user_id', meId);
+
+      setThreadReadMap((prev) => ({
+        ...prev,
+        [threadId]: { ...(prev[threadId] ?? {}), [meId]: nowIso },
+      }));
+    },
+    [meId]
+  );
+
+  // Realtime subscription for active chat room (messages + reactions + presence/typing)
   useEffect(() => {
     const sb = supabase;
-    if (mode !== 'supabase' || !sb || authState !== 'ready' || !activeTarget) return;
+    if (!sb || authState !== 'ready' || !activeTarget) return;
 
     fetchMessagesForTarget(activeTarget);
+    if (activeTarget.type === 'dm') {
+      markThreadRead(activeTarget.id);
+    }
 
     const filterCol = activeTarget.type === 'channel' ? 'channel_id' : 'thread_id';
     const msgChannel = sb
@@ -402,14 +495,27 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
           table: 'messages',
           filter: `${filterCol}=eq.${activeTarget.id}`,
         },
-        (payload) => {
+        async (payload) => {
           if (payload.eventType === 'INSERT') {
-            const incoming = { ...(payload.new as Message), reactions: [] };
+            const raw = payload.new as Message;
+            const resolvedImg = await resolveStorageUrl(raw.image_url);
+            const incoming: Message = { ...raw, image_url: resolvedImg, reactions: [] };
+            if (!profilesRef.current[incoming.author_id]) {
+              const { data: prof } = await sb
+                .from('profiles')
+                .select('*')
+                .eq('id', incoming.author_id)
+                .maybeSingle();
+              if (prof) setProfiles((prev) => ({ ...prev, [prof.id]: prof }));
+            }
             setMessages((prev) => (prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]));
+            if (activeTarget.type === 'dm' && incoming.author_id !== meId) {
+              markThreadRead(activeTarget.id);
+            }
           } else if (payload.eventType === 'UPDATE') {
             const updated = payload.new as Message;
             setMessages((prev) =>
-              prev.map((m) => (m.id === updated.id ? { ...m, ...updated } : m))
+              prev.map((m) => (m.id === updated.id ? { ...m, content: updated.content, edited_at: updated.edited_at } : m))
             );
           } else if (payload.eventType === 'DELETE') {
             const deletedId = (payload.old as { id: string }).id;
@@ -417,9 +523,40 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
         }
       )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'message_reactions' },
+        (payload) => {
+          if (payload.eventType === 'INSERT') {
+            const reaction = payload.new as MessageReaction;
+            setMessages((prev) =>
+              prev.map((m) => {
+                if (m.id !== reaction.message_id) return m;
+                const exists = m.reactions.some(
+                  (r) => r.user_id === reaction.user_id && r.emoji === reaction.emoji
+                );
+                return exists ? m : { ...m, reactions: [...m.reactions, reaction] };
+              })
+            );
+          } else if (payload.eventType === 'DELETE') {
+            const reaction = payload.old as MessageReaction;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === reaction.message_id
+                  ? {
+                      ...m,
+                      reactions: m.reactions.filter(
+                        (r) => !(r.user_id === reaction.user_id && r.emoji === reaction.emoji)
+                      ),
+                    }
+                  : m
+              )
+            );
+          }
+        }
+      )
       .subscribe();
 
-    // Presence & typing broadcast channel
     const presenceChannel = sb.channel(`vibe-presence:${activeTarget.type}:${activeTarget.id}`, {
       config: { presence: { key: meId } },
     });
@@ -458,7 +595,7 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
       sb.removeChannel(presenceChannel);
       presenceChannelRef.current = null;
     };
-  }, [mode, authState, activeTarget, meId, me?.username, fetchMessagesForTarget]);
+  }, [authState, activeTarget, meId, me?.username, fetchMessagesForTarget, markThreadRead]);
 
   const setActiveTarget = useCallback((target: { type: 'channel' | 'dm'; id: string } | null) => {
     setActiveTargetState(target);
@@ -472,16 +609,12 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const loadOlderMessages = useCallback(async () => {
     if (!activeTarget || messages.length === 0) return;
-    if (mode === 'demo') {
-      setHasMoreMessages(false);
-      return;
-    }
     await fetchMessagesForTarget(activeTarget, messages[0].created_at);
-  }, [activeTarget, messages, mode, fetchMessagesForTarget]);
+  }, [activeTarget, messages, fetchMessagesForTarget]);
 
   const sendTypingSignal = useCallback(
     (targetType: 'channel' | 'dm', targetId: string) => {
-      if (mode === 'supabase' && presenceChannelRef.current && me) {
+      if (presenceChannelRef.current && me) {
         presenceChannelRef.current.send({
           type: 'broadcast',
           event: 'typing',
@@ -489,24 +622,8 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
         });
       }
     },
-    [mode, me]
+    [me]
   );
-
-  const enterDemoMode = useCallback(() => {
-    setMode('demo');
-    setMeId(DEMO_ME_ID);
-    setProfiles(DEMO_PROFILES);
-    setFriendships(DEMO_FRIENDSHIPS);
-    setServers(DEMO_SERVERS);
-    setChannels(DEMO_CHANNELS);
-    setThreads(DEMO_THREADS);
-    setMessages(DEMO_MESSAGES);
-    setStories(DEMO_STORIES);
-    setPosts(DEMO_POSTS);
-    setActiveTargetState({ type: 'dm', id: 'dm-1' });
-    setAuthState('ready');
-    showToast('Entered Vibe Demo Mode — everything saves locally ✨', 'info');
-  }, [showToast]);
 
   const signInWithEmail = useCallback(
     async (email: string, password: string, isSignUp: boolean) => {
@@ -536,26 +653,16 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [showToast]);
 
   const signOut = useCallback(async () => {
-    if (mode === 'supabase' && supabase) {
-      await supabase.auth.signOut();
-      setAuthState('signed_out');
-    } else {
-      setAuthState('signed_out');
-    }
-  }, [mode]);
+    if (!supabase) return;
+    await supabase.auth.signOut();
+    resetAllState();
+    setAuthState('signed_out');
+  }, [resetAllState]);
 
   const uploadMedia = useCallback(
     async (bucket: 'avatars' | 'chat-media' | 'stories', path: string, file: File): Promise<string> => {
+      if (!supabase) throw new Error('Supabase is not configured');
       const compressed = await compressImageForUpload(file);
-      if (mode === 'demo' || !supabase) {
-        // Convert compressed blob to data URL for demo persistence
-        return await new Promise<string>((resolve) => {
-          const reader = new FileReader();
-          reader.onloadend = () => resolve((reader.result as string) || compressed.previewUrl);
-          reader.readAsDataURL(compressed.blob);
-        });
-      }
-
       const fullPath = `${path}.${compressed.extension}`;
       const { error } = await supabase.storage.from(bucket).upload(fullPath, compressed.blob, {
         contentType: compressed.contentType,
@@ -564,20 +671,17 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (error) throw error;
 
       if (bucket === 'avatars') {
-        const { data } = supabase.storage.from(bucket).getPublicUrl(fullPath);
-        return data.publicUrl;
+        return supabase.storage.from('avatars').getPublicUrl(fullPath).data.publicUrl;
       }
-      const { data: signed, error: signErr } = await supabase.storage
-        .from(bucket)
-        .createSignedUrl(fullPath, 60 * 60 * 24 * 7);
-      if (signErr || !signed) throw signErr ?? new Error('Could not sign media URL');
-      return signed.signedUrl;
+      // Store canonical storage:// URI in Postgres so signed URLs are freshly issued on read
+      return `${STORAGE_PREFIX}${bucket}/${fullPath}`;
     },
-    [mode]
+    []
   );
 
   const completeOnboarding = useCallback(
     async (input: OnboardingInput) => {
+      if (!supabase || !meId) return;
       const username = normalizeUsername(input.username);
       const displayName = sanitizePlainText(input.displayName.trim(), LIMITS.DISPLAY_NAME_MAX);
       const bio = sanitizePlainText(input.bio.trim(), LIMITS.BIO_MAX);
@@ -596,24 +700,22 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
         avatarUrl = await uploadMedia('avatars', `${meId}/avatar-${Date.now()}`, input.avatarFile);
       }
 
-      if (mode === 'supabase' && supabase) {
-        const { error } = await supabase.from('profiles').insert({
-          id: meId,
-          username,
-          display_name: displayName,
-          bio,
-          avatar_url: avatarUrl,
-          theme: 'dark',
-          accent_color: '#a855f7',
-        });
-        if (error) {
-          showToast(error.message, 'error');
-          throw error;
-        }
-        await hydrateSupabaseData(meId);
+      const { error } = await supabase.from('profiles').insert({
+        id: meId,
+        username,
+        display_name: displayName,
+        bio,
+        avatar_url: avatarUrl,
+        theme: 'dark',
+        accent_color: '#a855f7',
+      });
+      if (error) {
+        showToast(error.message, 'error');
+        throw error;
       }
+      await hydrateSupabaseData(meId);
     },
-    [meId, mode, uploadMedia, hydrateSupabaseData, showToast]
+    [meId, uploadMedia, hydrateSupabaseData, showToast]
   );
 
   const updateProfile = useCallback(
@@ -621,7 +723,7 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
       patch: Partial<Pick<Profile, 'display_name' | 'bio' | 'theme' | 'accent_color'>>,
       avatarFile?: File | null
     ) => {
-      if (!me) return;
+      if (!me || !supabase) return;
       let avatarUrl = me.avatar_url;
       if (avatarFile) {
         avatarUrl = await uploadMedia('avatars', `${me.id}/avatar-${Date.now()}`, avatarFile);
@@ -636,12 +738,10 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
         ...(patch.bio !== undefined ? { bio: sanitizePlainText(patch.bio, LIMITS.BIO_MAX) } : {}),
       };
 
-      if (mode === 'supabase' && supabase) {
-        const { error } = await supabase.from('profiles').update(cleanPatch).eq('id', me.id);
-        if (error) {
-          showToast(error.message, 'error');
-          return;
-        }
+      const { error } = await supabase.from('profiles').update(cleanPatch).eq('id', me.id);
+      if (error) {
+        showToast(error.message, 'error');
+        return;
       }
 
       setProfiles((prev) => ({
@@ -650,134 +750,125 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }));
       showToast('Profile updated ✨', 'success');
     },
-    [me, mode, uploadMedia, showToast]
+    [me, uploadMedia, showToast]
   );
 
   const sendMessage = useCallback(
     async (input: SendMessageInput) => {
-      if (!me) return;
+      if (!me || !supabase) return;
       const content = sanitizePlainText(input.content.trim(), LIMITS.MESSAGE_MAX);
       if (!content && !input.imageFile && !input.gifUrl) return;
 
       const targetId = input.channelId || input.threadId;
       if (!targetId) return;
 
-      let imageUrl: string | null = null;
+      let storedImageRef: string | null = null;
       if (input.imageFile) {
-        imageUrl = await uploadMedia('chat-media', `${targetId}/${me.id}/${Date.now()}`, input.imageFile);
+        storedImageRef = await uploadMedia('chat-media', `${targetId}/${me.id}/${Date.now()}`, input.imageFile);
       }
 
       const gifUrl = input.gifUrl?.trim() || null;
 
-      if (mode === 'supabase' && supabase) {
-        const { data, error } = await supabase
-          .from('messages')
-          .insert({
-            channel_id: input.channelId ?? null,
-            thread_id: input.threadId ?? null,
-            author_id: me.id,
-            content,
-            image_url: imageUrl,
-            gif_url: gifUrl,
-            reply_to_id: input.replyToId ?? null,
-          })
-          .select('*')
-          .single();
-        if (error) {
-          showToast(error.message, 'error');
-          return;
-        }
-        const inserted: Message = { ...data, reactions: [] };
-        setMessages((prev) => (prev.some((m) => m.id === inserted.id) ? prev : [...prev, inserted]));
+      const { data, error } = await supabase
+        .from('messages')
+        .insert({
+          channel_id: input.channelId ?? null,
+          thread_id: input.threadId ?? null,
+          author_id: me.id,
+          content,
+          image_url: storedImageRef,
+          gif_url: gifUrl,
+          reply_to_id: input.replyToId ?? null,
+        })
+        .select('*')
+        .single();
+
+      if (error) {
+        showToast(error.message, 'error');
         return;
       }
 
-      const newMsg: Message = {
-        id: `msg-${Date.now()}`,
-        channel_id: input.channelId ?? null,
-        thread_id: input.threadId ?? null,
-        author_id: me.id,
-        content,
-        image_url: imageUrl,
-        gif_url: gifUrl,
-        reply_to_id: input.replyToId ?? null,
-        edited_at: null,
-        created_at: new Date().toISOString(),
-        reactions: [],
-        read_by_ids: [me.id],
-      };
-      setMessages((prev) => [...prev, newMsg]);
+      const resolvedImg = await resolveStorageUrl(data.image_url);
+      const inserted: Message = { ...data, image_url: resolvedImg, reactions: [] };
+      setMessages((prev) => (prev.some((m) => m.id === inserted.id) ? prev : [...prev, inserted]));
+
       if (input.threadId) {
         setThreads((prev) =>
           prev.map((t) =>
             t.id === input.threadId
               ? {
                   ...t,
-                  last_message_at: newMsg.created_at,
-                  last_message_preview: content || (imageUrl ? '📷 Photo' : '🎞️ GIF'),
+                  last_message_at: inserted.created_at,
+                  last_message_preview: content || (resolvedImg ? '📷 Photo' : '🎞️ GIF'),
                 }
               : t
           )
         );
       }
     },
-    [me, mode, uploadMedia, showToast]
+    [me, uploadMedia, showToast]
   );
 
   const editMessage = useCallback(
     async (messageId: string, newContent: string) => {
+      if (!supabase) return;
       const clean = sanitizePlainText(newContent.trim(), LIMITS.MESSAGE_MAX);
       if (!clean) return;
       const editedAt = new Date().toISOString();
 
-      if (mode === 'supabase' && supabase) {
-        const { error } = await supabase
-          .from('messages')
-          .update({ content: clean, edited_at: editedAt })
-          .eq('id', messageId);
-        if (error) {
-          showToast(error.message, 'error');
-          return;
-        }
+      const { error } = await supabase
+        .from('messages')
+        .update({ content: clean, edited_at: editedAt })
+        .eq('id', messageId);
+
+      if (error) {
+        showToast(error.message, 'error');
+        return;
       }
+
       setMessages((prev) =>
         prev.map((m) => (m.id === messageId ? { ...m, content: clean, edited_at: editedAt } : m))
       );
     },
-    [mode, showToast]
+    [showToast]
   );
 
   const deleteMessage = useCallback(
     async (messageId: string) => {
-      if (mode === 'supabase' && supabase) {
-        const { error } = await supabase.from('messages').delete().eq('id', messageId);
-        if (error) {
-          showToast(error.message, 'error');
-          return;
-        }
+      if (!supabase) return;
+      const { error } = await supabase.from('messages').delete().eq('id', messageId);
+      if (error) {
+        showToast(error.message, 'error');
+        return;
       }
       setMessages((prev) => prev.filter((m) => m.id !== messageId));
       showToast('Message deleted', 'info');
     },
-    [mode, showToast]
+    [showToast]
   );
 
   const toggleReaction = useCallback(
     async (messageId: string, emoji: string) => {
-      if (!me) return;
+      if (!me || !supabase) return;
       const target = messages.find((m) => m.id === messageId);
       const exists = target?.reactions.some((r) => r.user_id === me.id && r.emoji === emoji);
 
-      if (mode === 'supabase' && supabase) {
-        if (exists) {
-          await supabase
-            .from('message_reactions')
-            .delete()
-            .match({ message_id: messageId, user_id: me.id, emoji });
-        } else {
-          await supabase
-            .from('message_reactions')
-            .insert({ message_id: messageId, user_id: me.id, emoji });
+      if (exists) {
+        const { error } = await supabase
+          .from('message_reactions')
+          .delete()
+          .match({ message_id: messageId, user_id: me.id, emoji });
+        if (error) {
+          showToast(error.message, 'error');
+          return;
+        }
+      } else {
+        const { error } = await supabase
+          .from('message_reactions')
+          .insert({ message_id: messageId, user_id: me.id, emoji });
+        if (error) {
+          showToast(error.message, 'error');
+          return;
         }
       }
 
@@ -791,128 +882,89 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
         })
       );
     },
-    [me, messages, mode]
+    [me, messages, showToast]
   );
 
   const createServer = useCallback(
     async (name: string, emoji: string, description: string): Promise<Server | null> => {
-      if (!me) return null;
+      if (!me || !supabase) return null;
       const cleanName = sanitizePlainText(name.trim(), LIMITS.SERVER_NAME_MAX);
       if (!cleanName) return null;
       const cleanDesc = sanitizePlainText(description.trim(), 200);
       const inviteCode = Math.random().toString(36).substring(2, 8).toUpperCase();
 
-      if (mode === 'supabase' && supabase) {
-        const { data: srv, error } = await supabase
-          .from('servers')
-          .insert({ name: cleanName, icon_emoji: emoji || '✨', description: cleanDesc, owner_id: me.id, invite_code: inviteCode })
-          .select('*')
-          .single();
-        if (error || !srv) {
-          showToast(error?.message ?? 'Could not create hangout', 'error');
-          return null;
-        }
-        await supabase.from('server_members').insert({ server_id: srv.id, user_id: me.id, role: 'owner' });
-        const { data: chs } = await supabase
-          .from('channels')
-          .insert([
-            { server_id: srv.id, name: 'general', topic: 'hang out & say hi', position: 0 },
-            { server_id: srv.id, name: 'memes', topic: 'drop your best finds', position: 1 },
-          ])
-          .select('*');
-        setServers((prev) => [...prev, srv]);
-        if (chs) {
-          setChannels((prev) => [...prev, ...chs]);
-          setActiveTargetState({ type: 'channel', id: chs[0].id });
-        }
-        showToast(`Created ${cleanName} ✨`, 'success');
-        return srv;
+      const { data: srv, error } = await supabase
+        .from('servers')
+        .insert({
+          name: cleanName,
+          icon_emoji: emoji || '✨',
+          description: cleanDesc,
+          owner_id: me.id,
+          invite_code: inviteCode,
+        })
+        .select('*')
+        .single();
+
+      if (error || !srv) {
+        showToast(error?.message ?? 'Could not create hangout', 'error');
+        return null;
       }
 
-      const srv: Server = {
-        id: `srv-${Date.now()}`,
-        name: cleanName,
-        icon_emoji: emoji || '✨',
-        description: cleanDesc,
-        invite_code: inviteCode,
-        owner_id: me.id,
-        created_at: new Date().toISOString(),
-        member_count: 1,
-      };
-      const chGeneral: Channel = {
-        id: `ch-${Date.now()}-1`,
-        server_id: srv.id,
-        name: 'general',
-        topic: 'hang out & say hi',
-        position: 0,
-      };
-      const chMemes: Channel = {
-        id: `ch-${Date.now()}-2`,
-        server_id: srv.id,
-        name: 'memes',
-        topic: 'drop your best finds',
-        position: 1,
-      };
+      const { error: memErr } = await supabase
+        .from('server_members')
+        .insert({ server_id: srv.id, user_id: me.id, role: 'owner' });
+
+      if (memErr) {
+        showToast(memErr.message, 'error');
+        return null;
+      }
+
+      const { data: chs } = await supabase
+        .from('channels')
+        .insert([
+          { server_id: srv.id, name: 'general', topic: 'hang out & say hi', position: 0 },
+          { server_id: srv.id, name: 'memes', topic: 'drop your best finds', position: 1 },
+        ])
+        .select('*');
+
       setServers((prev) => [...prev, srv]);
-      setChannels((prev) => [...prev, chGeneral, chMemes]);
-      setActiveTargetState({ type: 'channel', id: chGeneral.id });
-      showToast(`Created ${cleanName} · Invite: ${inviteCode}`, 'success');
+      if (chs && chs.length > 0) {
+        setChannels((prev) => [...prev, ...chs]);
+        setActiveTargetState({ type: 'channel', id: chs[0].id });
+      }
+      showToast(`Created ${cleanName} ✨`, 'success');
       return srv;
     },
-    [me, mode, showToast]
+    [me, showToast]
   );
 
   const joinServerByCode = useCallback(
     async (code: string) => {
+      if (!supabase || !me) return;
       const clean = code.trim().toUpperCase();
       if (!clean) return;
-      if (mode === 'supabase' && supabase) {
-        const { data: serverId, error } = await supabase.rpc('join_server_by_invite', { p_invite_code: clean });
-        if (error) {
-          showToast(error.message, 'error');
-          return;
-        }
-        if (me) await hydrateSupabaseData(me.id);
-        const firstCh = channels.find((c) => c.server_id === serverId);
-        if (firstCh) setActiveTargetState({ type: 'channel', id: firstCh.id });
-        showToast('Joined hangout!', 'success');
+
+      const { data: serverId, error } = await supabase.rpc('join_server_by_invite', {
+        p_invite_code: clean,
+      });
+      if (error) {
+        showToast(error.message, 'error');
         return;
       }
 
-      const existing = servers.find((s) => s.invite_code.toUpperCase() === clean);
-      if (existing) {
-        const ch = channels.find((c) => c.server_id === existing.id);
-        if (ch) setActiveTargetState({ type: 'channel', id: ch.id });
-        showToast(`Already in ${existing.name}`, 'info');
-        return;
+      const hydrated = await hydrateSupabaseData(me.id, true);
+      const firstCh = hydrated?.channels.find((c) => c.server_id === serverId);
+      if (firstCh) {
+        setActiveTargetState({ type: 'channel', id: firstCh.id });
       }
-      const newSrv: Server = {
-        id: `srv-${Date.now()}`,
-        name: `Hangout ${clean}`,
-        icon_emoji: '🪩',
-        description: 'Joined via invite code',
-        invite_code: clean,
-        owner_id: '00000000-0000-4000-8000-000000000002',
-        created_at: new Date().toISOString(),
-        member_count: 5,
-      };
-      const ch: Channel = {
-        id: `ch-${Date.now()}`,
-        server_id: newSrv.id,
-        name: 'general',
-        topic: 'welcome!',
-        position: 0,
-      };
-      setServers((prev) => [...prev, newSrv]);
-      setChannels((prev) => [...prev, ch]);
-      setActiveTargetState({ type: 'channel', id: ch.id });
-      showToast(`Joined ${newSrv.name} 🎉`, 'success');
+      showToast('Joined hangout!', 'success');
     },
-    [mode, me, hydrateSupabaseData, channels, servers, showToast]
+    [me, hydrateSupabaseData, showToast]
   );
 
   const createChannel = useCallback(
     async (serverId: string, name: string, topic: string) => {
+      if (!supabase) return;
       const cleanName = normalizeChannelName(name);
       if (!cleanName) {
         showToast('Channel name can use letters, numbers, and dashes.', 'error');
@@ -921,38 +973,27 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const cleanTopic = sanitizePlainText(topic.trim(), 120);
       const pos = channels.filter((c) => c.server_id === serverId).length;
 
-      if (mode === 'supabase' && supabase) {
-        const { data, error } = await supabase
-          .from('channels')
-          .insert({ server_id: serverId, name: cleanName, topic: cleanTopic, position: pos })
-          .select('*')
-          .single();
-        if (error || !data) {
-          showToast(error?.message ?? 'Could not create channel', 'error');
-          return;
-        }
-        setChannels((prev) => [...prev, data]);
-        setActiveTargetState({ type: 'channel', id: data.id });
+      const { data, error } = await supabase
+        .from('channels')
+        .insert({ server_id: serverId, name: cleanName, topic: cleanTopic, position: pos })
+        .select('*')
+        .single();
+
+      if (error || !data) {
+        showToast(error?.message ?? 'Could not create channel', 'error');
         return;
       }
 
-      const ch: Channel = {
-        id: `ch-${Date.now()}`,
-        server_id: serverId,
-        name: cleanName,
-        topic: cleanTopic,
-        position: pos,
-      };
-      setChannels((prev) => [...prev, ch]);
-      setActiveTargetState({ type: 'channel', id: ch.id });
+      setChannels((prev) => [...prev, data]);
+      setActiveTargetState({ type: 'channel', id: data.id });
       showToast(`#${cleanName} added`, 'success');
     },
-    [channels, mode, showToast]
+    [channels, showToast]
   );
 
   const createOrOpenDm = useCallback(
     async (friendId: string): Promise<string | null> => {
-      if (!me) return null;
+      if (!me || !supabase) return null;
       const existing = threads.find(
         (t) => !t.is_group && t.participants.some((p) => p.id === friendId)
       );
@@ -964,175 +1005,142 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const friend = profiles[friendId];
       if (!friend) return null;
 
-      if (mode === 'supabase' && supabase) {
-        const { data: thread, error } = await supabase
-          .from('dm_threads')
-          .insert({ is_group: false, created_by: me.id })
-          .select('*')
-          .single();
-        if (error || !thread) {
-          showToast(error?.message ?? 'Could not start DM', 'error');
-          return null;
-        }
-        await supabase.from('dm_participants').insert([
-          { thread_id: thread.id, user_id: me.id },
-          { thread_id: thread.id, user_id: friendId },
-        ]);
-        const newThread: DmThread = { ...thread, participants: [me, friend] };
-        setThreads((prev) => [newThread, ...prev]);
-        setActiveTargetState({ type: 'dm', id: thread.id });
-        return thread.id;
+      const { data: thread, error } = await supabase
+        .from('dm_threads')
+        .insert({ is_group: false, created_by: me.id })
+        .select('*')
+        .single();
+
+      if (error || !thread) {
+        showToast(error?.message ?? 'Could not start DM', 'error');
+        return null;
       }
 
-      const newThread: DmThread = {
-        id: `dm-${Date.now()}`,
-        is_group: false,
-        name: null,
-        last_message_at: new Date().toISOString(),
-        participants: [me, friend],
-        last_message_preview: '',
-        unread_count: 0,
-      };
+      const { error: partErr } = await supabase.from('dm_participants').insert([
+        { thread_id: thread.id, user_id: me.id },
+        { thread_id: thread.id, user_id: friendId },
+      ]);
+
+      if (partErr) {
+        showToast('Only friends can DM each other.', 'error');
+        return null;
+      }
+
+      const newThread: DmThread = { ...thread, participants: [me, friend] };
       setThreads((prev) => [newThread, ...prev]);
-      setActiveTargetState({ type: 'dm', id: newThread.id });
-      return newThread.id;
+      setActiveTargetState({ type: 'dm', id: thread.id });
+      return thread.id;
     },
-    [me, threads, profiles, mode, showToast]
+    [me, threads, profiles, showToast]
   );
 
   const createGroupChat = useCallback(
     async (name: string, friendIds: string[]): Promise<string | null> => {
-      if (!me || friendIds.length === 0) return null;
+      if (!me || !supabase || friendIds.length === 0) return null;
       const cleanName = sanitizePlainText(name.trim(), 50) || 'Squad Chat';
 
-      if (mode === 'supabase' && supabase) {
-        const { data: thread, error } = await supabase
-          .from('dm_threads')
-          .insert({ is_group: true, name: cleanName, created_by: me.id })
-          .select('*')
-          .single();
-        if (error || !thread) {
-          showToast(error?.message ?? 'Could not create group', 'error');
-          return null;
-        }
-        const rows = [me.id, ...friendIds].map((uid) => ({ thread_id: thread.id, user_id: uid }));
-        await supabase.from('dm_participants').insert(rows);
-        const newThread: DmThread = {
-          ...thread,
-          participants: [me, ...friendIds.map((id) => profiles[id]).filter(Boolean)],
-        };
-        setThreads((prev) => [newThread, ...prev]);
-        setActiveTargetState({ type: 'dm', id: thread.id });
-        return thread.id;
+      const { data: thread, error } = await supabase
+        .from('dm_threads')
+        .insert({ is_group: true, name: cleanName, created_by: me.id })
+        .select('*')
+        .single();
+
+      if (error || !thread) {
+        showToast(error?.message ?? 'Could not create group', 'error');
+        return null;
+      }
+
+      const rows = [me.id, ...friendIds].map((uid) => ({ thread_id: thread.id, user_id: uid }));
+      const { error: partErr } = await supabase.from('dm_participants').insert(rows);
+      if (partErr) {
+        showToast(partErr.message, 'error');
+        return null;
       }
 
       const newThread: DmThread = {
-        id: `dm-${Date.now()}`,
-        is_group: true,
-        name: cleanName,
-        last_message_at: new Date().toISOString(),
+        ...thread,
         participants: [me, ...friendIds.map((id) => profiles[id]).filter(Boolean)],
-        last_message_preview: 'Group created ✨',
       };
       setThreads((prev) => [newThread, ...prev]);
-      setActiveTargetState({ type: 'dm', id: newThread.id });
-      return newThread.id;
+      setActiveTargetState({ type: 'dm', id: thread.id });
+      return thread.id;
     },
-    [me, mode, profiles, showToast]
+    [me, profiles, showToast]
   );
 
   const sendFriendRequest = useCallback(
     async (username: string) => {
-      if (!me) return;
+      if (!me || !supabase) return;
       const clean = normalizeUsername(username);
       if (!clean || clean === me.username) {
         showToast('Enter a friend’s @username (not your own).', 'error');
         return;
       }
 
-      if (mode === 'supabase' && supabase) {
-        const { data: target } = await supabase
-          .from('profiles')
-          .select('*')
-          .eq('username', clean)
-          .maybeSingle();
-        if (!target) {
-          showToast(`No user found with @${clean}`, 'error');
-          return;
-        }
-        const { data: fr, error } = await supabase
-          .from('friendships')
-          .insert({ requester_id: me.id, addressee_id: target.id, status: 'pending' })
-          .select('*')
-          .single();
-        if (error) {
-          showToast(error.message, 'error');
-          return;
-        }
-        setProfiles((prev) => ({ ...prev, [target.id]: target }));
-        setFriendships((prev) => [...prev, fr]);
-        showToast(`Friend request sent to @${clean}`, 'success');
+      const { data: target } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('username', clean)
+        .maybeSingle();
+
+      if (!target) {
+        showToast(`No user found with @${clean}`, 'error');
         return;
       }
 
-      const match = Object.values(profiles).find((p) => p.username === clean);
-      if (!match) {
-        showToast(`Try "@sam_k" or "@zoe_spins" in Demo Mode`, 'info');
+      const { data: fr, error } = await supabase
+        .from('friendships')
+        .insert({ requester_id: me.id, addressee_id: target.id, status: 'pending' })
+        .select('*')
+        .single();
+
+      if (error) {
+        showToast(error.message, 'error');
         return;
       }
-      const exists = friendships.some(
-        (f) =>
-          (f.requester_id === me.id && f.addressee_id === match.id) ||
-          (f.requester_id === match.id && f.addressee_id === me.id)
-      );
-      if (exists) {
-        showToast(`You already have a connection with @${clean}`, 'info');
-        return;
-      }
-      setFriendships((prev) => [
-        ...prev,
-        {
-          id: `fr-${Date.now()}`,
-          requester_id: me.id,
-          addressee_id: match.id,
-          status: 'pending',
-          created_at: new Date().toISOString(),
-        },
-      ]);
+
+      setProfiles((prev) => ({ ...prev, [target.id]: target }));
+      setFriendships((prev) => [...prev, fr]);
       showToast(`Friend request sent to @${clean}`, 'success');
     },
-    [me, mode, profiles, friendships, showToast]
+    [me, showToast]
   );
 
   const respondFriendRequest = useCallback(
     async (friendshipId: string, action: 'accepted' | 'declined' | 'blocked') => {
+      if (!supabase) return;
       if (action === 'declined') {
-        if (mode === 'supabase' && supabase) {
-          await supabase.from('friendships').delete().eq('id', friendshipId);
+        const { error } = await supabase.from('friendships').delete().eq('id', friendshipId);
+        if (error) {
+          showToast(error.message, 'error');
+          return;
         }
         setFriendships((prev) => prev.filter((f) => f.id !== friendshipId));
         showToast('Request removed', 'info');
         return;
       }
 
-      if (mode === 'supabase' && supabase) {
-        const { error } = await supabase.from('friendships').update({ status: action }).eq('id', friendshipId);
-        if (error) {
-          showToast(error.message, 'error');
-          return;
-        }
+      const { error } = await supabase
+        .from('friendships')
+        .update({ status: action })
+        .eq('id', friendshipId);
+
+      if (error) {
+        showToast(error.message, 'error');
+        return;
       }
+
       setFriendships((prev) =>
         prev.map((f) => (f.id === friendshipId ? { ...f, status: action } : f))
       );
       showToast(action === 'accepted' ? 'Friend added! Say hi 👋' : 'User blocked', 'success');
     },
-    [mode, showToast]
+    [showToast]
   );
 
   const blockUser = useCallback(
     async (targetUserId: string) => {
-      if (!me || targetUserId === me.id) return;
+      if (!me || !supabase || targetUserId === me.id) return;
       const existing = friendships.find(
         (f) =>
           (f.requester_id === me.id && f.addressee_id === targetUserId) ||
@@ -1140,11 +1148,13 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
       );
 
       if (existing) {
-        if (mode === 'supabase' && supabase) {
-          await supabase
-            .from('friendships')
-            .update({ status: 'blocked', requester_id: me.id, addressee_id: targetUserId })
-            .eq('id', existing.id);
+        const { error } = await supabase
+          .from('friendships')
+          .update({ status: 'blocked', requester_id: me.id, addressee_id: targetUserId })
+          .eq('id', existing.id);
+        if (error) {
+          showToast(error.message, 'error');
+          return;
         }
         setFriendships((prev) =>
           prev.map((f) =>
@@ -1154,90 +1164,74 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
           )
         );
       } else {
-        if (mode === 'supabase' && supabase) {
-          const { data } = await supabase
-            .from('friendships')
-            .insert({ requester_id: me.id, addressee_id: targetUserId, status: 'blocked' })
-            .select('*')
-            .single();
-          if (data) setFriendships((prev) => [...prev, data]);
-        } else {
-          setFriendships((prev) => [
-            ...prev,
-            {
-              id: `fr-${Date.now()}`,
-              requester_id: me.id,
-              addressee_id: targetUserId,
-              status: 'blocked',
-              created_at: new Date().toISOString(),
-            },
-          ]);
+        const { data, error } = await supabase
+          .from('friendships')
+          .insert({ requester_id: me.id, addressee_id: targetUserId, status: 'blocked' })
+          .select('*')
+          .single();
+        if (error) {
+          showToast(error.message, 'error');
+          return;
         }
+        if (data) setFriendships((prev) => [...prev, data]);
       }
+
       showToast('User blocked. Their messages and stories are hidden.', 'info');
     },
-    [me, friendships, mode, showToast]
+    [me, friendships, showToast]
   );
 
   const unblockUser = useCallback(
     async (friendshipId: string) => {
-      if (mode === 'supabase' && supabase) {
-        await supabase.from('friendships').delete().eq('id', friendshipId);
+      if (!supabase) return;
+      const { error } = await supabase.from('friendships').delete().eq('id', friendshipId);
+      if (error) {
+        showToast(error.message, 'error');
+        return;
       }
       setFriendships((prev) => prev.filter((f) => f.id !== friendshipId));
       showToast('User unblocked', 'info');
     },
-    [mode, showToast]
+    [showToast]
   );
 
   const createStory = useCallback(
     async (input: CreateStoryInput) => {
-      if (!me) return;
-      const textContent = input.textContent ? sanitizePlainText(input.textContent.trim(), LIMITS.STORY_TEXT_MAX) : null;
-      let mediaUrl: string | null = null;
+      if (!me || !supabase) return;
+      const textContent = input.textContent
+        ? sanitizePlainText(input.textContent.trim(), LIMITS.STORY_TEXT_MAX)
+        : null;
+      let storedMediaRef: string | null = null;
       if (input.imageFile) {
-        mediaUrl = await uploadMedia('stories', `${me.id}/${Date.now()}`, input.imageFile);
+        storedMediaRef = await uploadMedia('stories', `${me.id}/${Date.now()}`, input.imageFile);
       }
-      if (!textContent && !mediaUrl) return;
+      if (!textContent && !storedMediaRef) return;
 
       const bgGradient = input.bgGradient || STORY_GRADIENTS[0];
       const expiresAt = new Date(Date.now() + 24 * 3600_000).toISOString();
 
-      if (mode === 'supabase' && supabase) {
-        const { data, error } = await supabase
-          .from('stories')
-          .insert({
-            author_id: me.id,
-            media_url: mediaUrl,
-            text_content: textContent,
-            bg_gradient: bgGradient,
-            expires_at: expiresAt,
-          })
-          .select('*')
-          .single();
-        if (error || !data) {
-          showToast(error?.message ?? 'Could not share story', 'error');
-          return;
-        }
-        setStories((prev) => [data, ...prev]);
-        showToast('Story posted for 24h ✨', 'success');
+      const { data, error } = await supabase
+        .from('stories')
+        .insert({
+          author_id: me.id,
+          media_url: storedMediaRef,
+          text_content: textContent,
+          bg_gradient: bgGradient,
+          expires_at: expiresAt,
+        })
+        .select('*')
+        .single();
+
+      if (error || !data) {
+        showToast(error?.message ?? 'Could not share story', 'error');
         return;
       }
 
-      const story: Story = {
-        id: `st-${Date.now()}`,
-        author_id: me.id,
-        media_url: mediaUrl,
-        text_content: textContent,
-        bg_gradient: bgGradient,
-        created_at: new Date().toISOString(),
-        expires_at: expiresAt,
-        viewed: false,
-      };
-      setStories((prev) => [story, ...prev]);
+      const resolvedMedia = await resolveStorageUrl(data.media_url);
+      setStories((prev) => [{ ...data, media_url: resolvedMedia }, ...prev]);
       showToast('Story posted for 24h ✨', 'success');
     },
-    [me, mode, uploadMedia, showToast]
+    [me, uploadMedia, showToast]
   );
 
   const markStoryViewed = useCallback((storyId: string) => {
@@ -1250,7 +1244,9 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!clean) return;
       const threadId = await createOrOpenDm(authorId);
       if (!threadId) return;
-      const prefix = storySnippet ? `Replied to story ("${storySnippet.slice(0, 48)}"): ` : 'Replied to your story: ';
+      const prefix = storySnippet
+        ? `Replied to story ("${storySnippet.slice(0, 48)}"): `
+        : 'Replied to your story: ';
       await sendMessage({ threadId, content: `${prefix}${clean}` });
       showToast('Reply sent via DM 💌', 'success');
     },
@@ -1259,81 +1255,63 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const createProfilePost = useCallback(
     async (imageFile: File, caption: string) => {
-      if (!me) return;
+      if (!me || !supabase) return;
       const cleanCaption = sanitizePlainText(caption.trim(), LIMITS.CAPTION_MAX);
       const imageUrl = await uploadMedia('avatars', `${me.id}/post-${Date.now()}`, imageFile);
 
-      if (mode === 'supabase' && supabase) {
-        const { data, error } = await supabase
-          .from('profile_posts')
-          .insert({ author_id: me.id, image_url: imageUrl, caption: cleanCaption })
-          .select('*')
-          .single();
-        if (error || !data) {
-          showToast(error?.message ?? 'Could not add photo', 'error');
-          return;
-        }
-        setPosts((prev) => [data, ...prev]);
-        showToast('Added to your grid 📸', 'success');
+      const { data, error } = await supabase
+        .from('profile_posts')
+        .insert({ author_id: me.id, image_url: imageUrl, caption: cleanCaption })
+        .select('*')
+        .single();
+
+      if (error || !data) {
+        showToast(error?.message ?? 'Could not add photo', 'error');
         return;
       }
-
-      const post: ProfilePost = {
-        id: `post-${Date.now()}`,
-        author_id: me.id,
-        image_url: imageUrl,
-        caption: cleanCaption,
-        created_at: new Date().toISOString(),
-      };
-      setPosts((prev) => [post, ...prev]);
+      setPosts((prev) => [data, ...prev]);
       showToast('Added to your grid 📸', 'success');
     },
-    [me, mode, uploadMedia, showToast]
+    [me, uploadMedia, showToast]
   );
 
   const submitReport = useCallback(
     async (payload: ReportPayload) => {
+      if (!supabase || !me) return;
       const reason = sanitizePlainText(payload.reason.trim(), LIMITS.REPORT_MAX);
       if (reason.length < 3) {
         showToast('Please add a brief reason for the report.', 'error');
         return;
       }
-      if (mode === 'supabase' && supabase && me) {
-        const { error } = await supabase.from('reports').insert({
-          reporter_id: me.id,
-          target_user_id: payload.target_user_id,
-          message_id: payload.message_id,
-          reason,
-        });
-        if (error) {
-          showToast(error.message, 'error');
-          return;
-        }
-      }
-      showToast('Report submitted. Thank you for keeping Vibe safe.', 'success');
-    },
-    [mode, me, showToast]
-  );
 
-  const deleteMyAccount = useCallback(async () => {
-    if (mode === 'supabase' && supabase) {
-      const { error } = await supabase.rpc('delete_my_account');
+      const { error } = await supabase.from('reports').insert({
+        reporter_id: me.id,
+        target_user_id: payload.target_user_id,
+        message_id: payload.message_id,
+        reason,
+      });
       if (error) {
         showToast(error.message, 'error');
         return;
       }
-      await supabase.auth.signOut();
-      setAuthState('signed_out');
-      showToast('Account and data permanently deleted.', 'info');
+      showToast('Report submitted. Thank you for keeping Vibe safe.', 'success');
+    },
+    [me, showToast]
+  );
+
+  const deleteMyAccount = useCallback(async () => {
+    if (!supabase) return;
+    const { error } = await supabase.rpc('delete_my_account');
+    if (error) {
+      showToast(error.message, 'error');
       return;
     }
-
-    localStorage.removeItem(DEMO_STORAGE_KEY);
+    await supabase.auth.signOut();
+    resetAllState();
     setAuthState('signed_out');
-    showToast('Demo data cleared.', 'info');
-  }, [mode, showToast]);
+    showToast('Account and data permanently deleted.', 'info');
+  }, [resetAllState, showToast]);
 
-  // Filter out blocked users & expired stories everywhere
   const blockedUserIds = useMemo(() => {
     const set = new Set<string>();
     friendships.forEach((f) => {
@@ -1349,12 +1327,21 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return stories.filter((s) => s.expires_at > nowIso && !blockedUserIds.has(s.author_id));
   }, [stories, blockedUserIds]);
 
+  // Attach live read_by_ids to DM messages from threadReadMap
   const visibleMessages = useMemo(() => {
-    return messages.filter((m) => !blockedUserIds.has(m.author_id));
-  }, [messages, blockedUserIds]);
+    return messages
+      .filter((m) => !blockedUserIds.has(m.author_id))
+      .map((m) => {
+        if (!m.thread_id) return m;
+        const readers = threadReadMap[m.thread_id] ?? {};
+        const readByIds = Object.entries(readers)
+          .filter(([, readAt]) => readAt >= m.created_at)
+          .map(([uid]) => uid);
+        return { ...m, read_by_ids: readByIds.length > 0 ? readByIds : [m.author_id] };
+      });
+  }, [messages, blockedUserIds, threadReadMap]);
 
   const value: VibeContextValue = {
-    mode,
     authState,
     me,
     profiles,
@@ -1374,7 +1361,6 @@ export const VibeProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setActiveTarget,
     loadOlderMessages,
     sendTypingSignal,
-    enterDemoMode,
     signInWithEmail,
     signInWithGoogle,
     signOut,

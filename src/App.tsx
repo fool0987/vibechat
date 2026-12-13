@@ -16,7 +16,7 @@ import { ServersPage } from './pages/ServersPage';
 import { StoriesPage } from './pages/StoriesPage';
 
 const AppShell: React.FC = () => {
-  const { authState, me, threads, channels, stories, friendships, toast, mode } = useVibe();
+  const { authState, me, threads, channels, stories, friendships, toast } = useVibe();
   const location = useLocation();
 
   if (authState === 'loading') {
@@ -30,7 +30,7 @@ const AppShell: React.FC = () => {
     );
   }
 
-  if (authState === 'signed_out' || authState === 'needs_onboarding') {
+  if (authState === 'unconfigured' || authState === 'signed_out' || authState === 'needs_onboarding') {
     return (
       <>
         <OfflineIndicator />
@@ -103,9 +103,6 @@ const AppShell: React.FC = () => {
 
         <div className="flex flex-col items-center gap-3 w-full">
           <PWAInstallButton compact />
-          {mode === 'demo' && (
-            <span className="text-[10px] font-medium text-[var(--text-muted)]">Demo</span>
-          )}
           {me && (
             <NavLink to="/profile" aria-label="Your profile" className="cursor-pointer">
               <Avatar

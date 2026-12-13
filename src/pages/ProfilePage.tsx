@@ -20,7 +20,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { ACCENT_PRESETS } from '../lib/demoData';
+import { ACCENT_PRESETS } from '../lib/presets';
 import { LIMITS, isSafeMediaUrl, normalizeUsername } from '../lib/validation';
 import { useVibe } from '../hooks/useVibeStore';
 import type { ProfilePost, ThemeMode } from '../types';
@@ -367,7 +367,7 @@ export const ProfilePage: React.FC = () => {
                 type="text"
                 value={friendUsernameInput}
                 onChange={(e) => setFriendUsernameInput(normalizeUsername(e.target.value))}
-                placeholder="Add friend by @username (try sam_k)"
+                placeholder="Add friend by @username"
                 className="flex-1 min-h-[44px] rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-hairline)] px-4 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--vibe-accent)]"
               />
               <button

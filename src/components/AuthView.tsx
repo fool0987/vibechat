@@ -1,17 +1,15 @@
 import React, { useRef, useState } from 'react';
-import { Camera, Mail, Sparkles } from 'lucide-react';
-import { isSupabaseConfigured } from '../lib/supabase';
+import { Camera, Mail } from 'lucide-react';
 import { LIMITS, normalizeUsername } from '../lib/validation';
 import { useVibe } from '../hooks/useVibeStore';
 
 export const AuthView: React.FC = () => {
-  const { authState, signInWithEmail, signInWithGoogle, enterDemoMode, completeOnboarding } = useVibe();
+  const { authState, signInWithEmail, signInWithGoogle, completeOnboarding } = useVibe();
   const [isSignUp, setIsSignUp] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
 
-  // Onboarding fields
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [bio, setBio] = useState('');
@@ -38,6 +36,30 @@ export const AuthView: React.FC = () => {
       setLoading(false);
     }
   };
+
+  if (authState === 'unconfigured') {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[var(--bg-canvas)] p-4">
+        <div className="w-full max-w-md rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-6 sm:p-8 shadow-2xl space-y-5">
+          <div className="text-center space-y-2">
+            <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-gradient-to-tr from-violet-600 via-fuchsia-500 to-cyan-400 text-white font-display text-2xl font-bold shadow-lg">
+              V
+            </div>
+            <h1 className="text-2xl font-bold text-[var(--text-primary)]">Connect Supabase to Start</h1>
+            <p className="text-sm text-[var(--text-muted)]">
+              Vibe needs your free Supabase project keys to enable auth, real-time chat, and media uploads.
+            </p>
+          </div>
+
+          <ol className="space-y-2.5 text-xs text-[var(--text-secondary)] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] rounded-2xl p-4 list-decimal list-inside leading-relaxed">
+            <li>Create a free project at supabase.com and run <code className="font-mono-tabular text-[var(--text-primary)]">supabase/schema.sql</code>.</li>
+            <li>Set <code className="font-mono-tabular text-[var(--text-primary)]">VITE_SUPABASE_URL</code> and <code className="font-mono-tabular text-[var(--text-primary)]">VITE_SUPABASE_ANON_KEY</code> in <code className="font-mono-tabular text-[var(--text-primary)]">.env.local</code> or Vercel.</li>
+            <li>Reload this page to sign in with Email or Google.</li>
+          </ol>
+        </div>
+      </div>
+    );
+  }
 
   if (authState === 'needs_onboarding') {
     return (
@@ -87,7 +109,7 @@ export const AuthView: React.FC = () => {
                 type="text"
                 value={username}
                 onChange={(e) => setUsername(normalizeUsername(e.target.value))}
-                placeholder="alex_vibes"
+                placeholder="your_handle"
                 required
                 minLength={LIMITS.USERNAME_MIN}
                 maxLength={LIMITS.USERNAME_MAX}
@@ -103,7 +125,7 @@ export const AuthView: React.FC = () => {
                 type="text"
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value.slice(0, LIMITS.DISPLAY_NAME_MAX))}
-                placeholder="Alex Rivera"
+                placeholder="Your Name"
                 required
                 className="w-full rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-hairline)] px-4 py-2.5 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--vibe-accent)]"
               />
@@ -149,75 +171,58 @@ export const AuthView: React.FC = () => {
           </p>
         </div>
 
-        {isSupabaseConfigured ? (
-          <>
-            <button
-              type="button"
-              onClick={signInWithGoogle}
-              className="w-full min-h-[46px] rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-hairline)] flex items-center justify-center gap-2.5 text-sm font-semibold text-[var(--text-primary)] hover:border-[var(--vibe-accent)] cursor-pointer transition"
-            >
-              <span>Continue with Google</span>
-            </button>
-
-            <div className="flex items-center gap-3 text-xs text-[var(--text-muted)]">
-              <div className="h-px flex-1 bg-[var(--border-hairline)]" />
-              <span>or use email</span>
-              <div className="h-px flex-1 bg-[var(--border-hairline)]" />
-            </div>
-
-            <form onSubmit={handleAuthSubmit} className="space-y-3">
-              <input
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@example.com"
-                required
-                className="w-full min-h-[44px] rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-hairline)] px-4 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--vibe-accent)]"
-              />
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Password (min 6 chars)"
-                required
-                minLength={6}
-                className="w-full min-h-[44px] rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-hairline)] px-4 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--vibe-accent)]"
-              />
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full min-h-[46px] rounded-2xl text-sm font-semibold text-white flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-                style={{ backgroundColor: 'var(--vibe-accent)' }}
-              >
-                <Mail className="w-4 h-4" />
-                <span>{isSignUp ? 'Create Account' : 'Sign In'}</span>
-              </button>
-            </form>
-
-            <div className="text-center">
-              <button
-                type="button"
-                onClick={() => setIsSignUp((v) => !v)}
-                className="text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                {isSignUp ? 'Already have an account? Sign in' : "New to Vibe? Create an account"}
-              </button>
-            </div>
-          </>
-        ) : (
-          <div className="rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-hairline)] p-4 text-xs text-[var(--text-secondary)] leading-relaxed">
-            Supabase environment variables aren&apos;t connected yet. Jump straight into Demo Mode to explore chats, stories, hangouts, and profiles!
-          </div>
-        )}
-
         <button
           type="button"
-          onClick={enterDemoMode}
-          className="w-full min-h-[46px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-sm font-semibold text-[var(--text-primary)] flex items-center justify-center gap-2 hover:border-[var(--vibe-accent)] cursor-pointer"
+          onClick={signInWithGoogle}
+          className="w-full min-h-[46px] rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-hairline)] flex items-center justify-center gap-2.5 text-sm font-semibold text-[var(--text-primary)] hover:border-[var(--vibe-accent)] cursor-pointer transition"
         >
-          <Sparkles className="w-4 h-4 text-[var(--vibe-accent)]" />
-          <span>Explore Demo Mode</span>
+          <span>Continue with Google</span>
         </button>
+
+        <div className="flex items-center gap-3 text-xs text-[var(--text-muted)]">
+          <div className="h-px flex-1 bg-[var(--border-hairline)]" />
+          <span>or use email</span>
+          <div className="h-px flex-1 bg-[var(--border-hairline)]" />
+        </div>
+
+        <form onSubmit={handleAuthSubmit} className="space-y-3">
+          <input
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="you@example.com"
+            required
+            className="w-full min-h-[44px] rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-hairline)] px-4 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--vibe-accent)]"
+          />
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="Password (min 6 chars)"
+            required
+            minLength={6}
+            className="w-full min-h-[44px] rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-hairline)] px-4 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--vibe-accent)]"
+          />
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full min-h-[46px] rounded-2xl text-sm font-semibold text-white flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            style={{ backgroundColor: 'var(--vibe-accent)' }}
+          >
+            <Mail className="w-4 h-4" />
+            <span>{isSignUp ? 'Create Account' : 'Sign In'}</span>
+          </button>
+        </form>
+
+        <div className="text-center">
+          <button
+            type="button"
+            onClick={() => setIsSignUp((v) => !v)}
+            className="text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            {isSignUp ? 'Already have an account? Sign in' : 'New to Vibe? Create an account'}
+          </button>
+        </div>
       </div>
     </div>
   );

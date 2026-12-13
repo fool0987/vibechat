@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { ImagePlus, Sparkles, X } from 'lucide-react';
-import { STORY_GRADIENTS } from '../lib/demoData';
+import { STORY_GRADIENTS } from '../lib/presets';
 import { LIMITS } from '../lib/validation';
 import { useVibe } from '../hooks/useVibeStore';
 

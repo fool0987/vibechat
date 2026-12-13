@@ -10,7 +10,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { QUICK_EMOJIS } from '../lib/demoData';
+import { QUICK_EMOJIS } from '../lib/presets';
 import { LIMITS, isSafeMediaUrl } from '../lib/validation';
 import { useVibe } from '../hooks/useVibeStore';
 import type { Message } from '../types';

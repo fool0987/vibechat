@@ -603,15 +603,19 @@ create policy "Chat media readable by channel or thread members"
   on storage.objects for select
   to authenticated
   using (
-    bucket_id = 'chat-media'
-    and (
-      public.is_thread_member(((storage.foldername(name))[1])::uuid, auth.uid())
-      or exists (
-        select 1 from public.channels c
-        where c.id = ((storage.foldername(name))[1])::uuid
-          and public.is_server_member(c.server_id, auth.uid())
+    case
+      when bucket_id = 'chat-media'
+        and (storage.foldername(name))[1] ~ '^[0-9a-fA-F-]{36}$'
+      then (
+        public.is_thread_member(((storage.foldername(name))[1])::uuid, auth.uid())
+        or exists (
+          select 1 from public.channels c
+          where c.id = ((storage.foldername(name))[1])::uuid
+            and public.is_server_member(c.server_id, auth.uid())
+        )
       )
-    )
+      else false
+    end
   );
 
 create policy "Chat media uploadable by members"
@@ -628,12 +632,18 @@ create policy "Stories media readable by friends and owner"
   on storage.objects for select
   to authenticated
   using (
-    bucket_id = 'stories'
-    and not public.is_blocked(auth.uid(), ((storage.foldername(name))[1])::uuid)
-    and (
-      (storage.foldername(name))[1] = auth.uid()::text
-      or public.are_friends(auth.uid(), ((storage.foldername(name))[1])::uuid)
-    )
+    case
+      when bucket_id = 'stories'
+        and (storage.foldername(name))[1] ~ '^[0-9a-fA-F-]{36}$'
+      then (
+        not public.is_blocked(auth.uid(), ((storage.foldername(name))[1])::uuid)
+        and (
+          (storage.foldername(name))[1] = auth.uid()::text
+          or public.are_friends(auth.uid(), ((storage.foldername(name))[1])::uuid)
+        )
+      )
+      else false
+    end
   );
 
 create policy "Users can upload their own story media"
@@ -658,3 +668,4 @@ alter publication supabase_realtime add table public.message_reactions;
 alter publication supabase_realtime add table public.friendships;
 alter publication supabase_realtime add table public.stories;
 alter publication supabase_realtime add table public.dm_threads;
+alter publication supabase_realtime add table public.dm_participants;

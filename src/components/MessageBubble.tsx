@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Ban, Check, CheckCheck, CornerUpLeft, Flag, ImageOff, Pencil, SmilePlus, Trash2, X } from 'lucide-react';
-import { QUICK_EMOJIS } from '../lib/demoData';
+import { QUICK_EMOJIS } from '../lib/presets';
 import { formatTimeClock, isSafeMediaUrl } from '../lib/validation';
 import { useVibe } from '../hooks/useVibeStore';
 import type { Message, Profile } from '../types';
